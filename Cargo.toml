@@ -1,0 +1,22 @@
+[workspace]
+resolver = "2"
+members = ["crates/app", "crates/core"]
+exclude = ["vendor"]
+
+[patch.crates-io]
+# See vendor/README.md.
+xattr = { path = "vendor/xattr" }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 16
+strip = "debuginfo"
+panic = "abort"
+
+[profile.dev]
+debug = "line-tables-only"
+
+# Make the UI smooth in debug builds too: optimize dependencies.
+[profile.dev.package."*"]
+opt-level = 2

@@ -1,0 +1,57 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: tm
+          POSTGRES_PASSWORD: tm
+          POSTGRES_DB: tmdemo
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U tm" --health-interval 5s --health-timeout 5s --health-retries 10
+      mysql:
+        image: mariadb:10.11
+        env:
+          MARIADB_USER: tm
+          MARIADB_PASSWORD: tm
+          MARIADB_DATABASE: tmdemo
+          MARIADB_ROOT_PASSWORD: root
+        ports: ["3306:3306"]
+        options: >-
+          --health-cmd "healthcheck.sh --connect --innodb_initialized" --health-interval 5s --health-timeout 5s --health-retries 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install system libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev \
+            libwayland-dev libfontconfig1-dev libfreetype6-dev postgresql-client
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Load demo data
+        run: PGPASSWORD=tm psql -h localhost -U tm tmdemo -q -f scripts/demo-db.sql
+      - name: Test
+        env:
+          TM_TEST_PG: tm:tm@localhost:5432/tmdemo
+          TM_TEST_MYSQL: tm:tm@127.0.0.1:3306/tmdemo
+        run: cargo test --workspace --locked
+
+  linux-binary:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build against glibc 2.27 and check symbol versions
+        run: scripts/build-linux.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tablemaster-linux-x86_64
+          path: dist/tablemaster
