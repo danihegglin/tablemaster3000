@@ -112,3 +112,36 @@ fn mysql_end_to_end() {
 
     run(conn.as_mut(), "DROP TABLE tm_test_people", 10);
 }
+
+fn session_query(session: &tm_core::Session, events: &mut futures::channel::mpsc::UnboundedReceiver<tm_core::Event>, sql: &str) -> Result<Vec<Option<String>>, String> {
+    use futures::StreamExt;
+    session.send(tm_core::Command::Execute { id: 1, sql: sql.into(), max_rows: 1000, source: None });
+    let mut values = Vec::new();
+    futures::executor::block_on(async {
+        while let Some(event) = events.next().await {
+            match event {
+                tm_core::Event::ConnectFailed(error) => return Err(error),
+                tm_core::Event::Rows { chunk, .. } => values.extend((0..chunk.rows()).map(|r| chunk.get(r, 0).map(str::to_owned))),
+                tm_core::Event::Finished { result, .. } => return result.map(|_| values),
+                _ => {}
+            }
+        }
+        Err("session ended".into())
+    })
+}
+
+#[test]
+fn mysql_schema_scoped_session() {
+    let Some(mut config) = config() else {
+        eprintln!("TM_TEST_MYSQL not set, skipping");
+        return;
+    };
+    let database = std::mem::take(&mut config.database);
+    // Connected without a default database, the scope picks one.
+    let (session, mut events) = tm_core::Session::spawn_scoped(config.clone(), Some(database.clone()));
+    assert_eq!(session_query(&session, &mut events, "select database()").unwrap(), [Some(database)]);
+
+    let (session, mut events) = tm_core::Session::spawn_scoped(config, Some("tm_no_such_schema".into()));
+    let error = session_query(&session, &mut events, "select 1").unwrap_err();
+    assert!(error.contains("Could not switch to schema tm_no_such_schema"), "{error}");
+}

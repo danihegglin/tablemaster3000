@@ -36,6 +36,34 @@ driver interface.
   (`Ctrl+Shift+M`), `Ctrl+click` or middle-click a table to open it in a new
   window, and a cross-window switcher (`Ctrl+P`).
 - Cancel a running query (`Ctrl+F2` or Stop).
+- Schema views: for one database with several schemas, open a **console and
+  a table data view side by side for each schema** (⊞ next to a schema in the
+  sidebar, or double-click the schema). Both panes have their own session
+  scoped to that schema (`search_path` on PostgreSQL, `USE` on MySQL,
+  `CURRENT_SCHEMA` on Oracle), so unqualified names in the console resolve
+  there and a long console query never blocks the data view. Each view lists
+  its schema's tables; double-clicking a table in the sidebar loads it into
+  that schema's data view.
+- Multiview: ⊞ next to a connection opens a schema view for every schema (up
+  to nine) and tiles them in one window, so all schemas are visible at once.
+  `Ctrl+Shift+L` (or ⊞ Tile / ▣ Single) switches any window between tiles and
+  one tab at a time; `Alt+1..9` jumps to a tab. If the current window already
+  holds other tabs, the multiview opens in a window of its own.
+
+### Schema views
+
+```
+┌ ⊞ sales ─────────────────────────────────────────────────────┐
+│ tables  │ console (search_path = sales)  │ data view         │
+│ deals   │ select stage, sum(amount)      │ SELECT * FROM     │
+│ ...     │ from deals group by 1          │ "sales"."deals"   │
+└──────────────────────────────────────────────────────────────┘
+```
+
+In a tile the view is stacked (console above data) and the toolbars are
+hidden; every action stays on its key. `F7` moves between console and data
+inside a schema view, `Ctrl+Shift+B` shows or hides its table list, and the
+divider between the panes can be dragged.
 
 ### Keys
 
@@ -49,6 +77,10 @@ driver interface.
 | `Ctrl+P` | Switcher across all windows |
 | `Ctrl+T` / `Ctrl+W` | New tab / close tab |
 | `Ctrl+Tab` / `Ctrl+Shift+Tab` | Next / previous tab |
+| `Alt+1` … `Alt+9` | Jump to tab 1 … 9 |
+| `Ctrl+Shift+L` | Tile all tabs of the window / back to one tab |
+| `F7` | Schema view: switch between console and data view |
+| `Ctrl+Shift+B` | Schema view: show / hide its table list |
 | `Ctrl+Shift+N` | New window on the same connection |
 | `Ctrl+Shift+M` | Move the tab to a new window |
 | `Ctrl+Alt+N` | New connection |
@@ -134,6 +166,7 @@ crates/app    tablemaster: the GPUI application
   grid.rs         virtualized result grid, editing, sort/filter
   editor.rs       text editor element (SQL editor and all inputs)
   query_tab.rs    a tab: editor + grid + its own session
+  schema_view.rs  a schema's console + data view, both scoped to the schema
   workspace.rs    a window: sidebar, tabs, multi-window plumbing
   switcher.rs     cross-window switcher
   form.rs         connection dialog

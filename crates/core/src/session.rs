@@ -63,6 +63,17 @@ impl Session {
     /// Starts the worker thread; the connection is established in the
     /// background and reported with [`Event::Connected`] / [`Event::ConnectFailed`].
     pub fn spawn(config: ConnectionConfig) -> (Session, UnboundedReceiver<Event>) {
+        Self::spawn_scoped(config, None)
+    }
+
+    /// Like [`Session::spawn`], but right after connecting the session makes
+    /// `schema` its current schema (`search_path` on PostgreSQL, `USE` on
+    /// MySQL, `CURRENT_SCHEMA` on Oracle), so unqualified names resolve there.
+    /// Failing to switch is reported as [`Event::ConnectFailed`].
+    pub fn spawn_scoped(
+        config: ConnectionConfig,
+        schema: Option<String>,
+    ) -> (Session, UnboundedReceiver<Event>) {
         let (event_tx, event_rx) = unbounded();
         let (command_tx, command_rx) = mpsc::channel();
         let cancel = Arc::new(Mutex::new(None));
@@ -76,7 +87,7 @@ impl Session {
         };
         std::thread::Builder::new()
             .name(format!("tm-session-{}", config.display_name()))
-            .spawn(move || worker(config, command_rx, event_tx, cancel, abort, busy))
+            .spawn(move || worker(config, schema, command_rx, event_tx, cancel, abort, busy))
             .expect("failed to spawn session thread");
         (session, event_rx)
     }
@@ -97,6 +108,7 @@ impl Session {
 
 fn worker(
     config: ConnectionConfig,
+    schema: Option<String>,
     commands: mpsc::Receiver<Command>,
     events: UnboundedSender<Event>,
     cancel: Arc<Mutex<Option<CancelFn>>>,
@@ -110,6 +122,14 @@ fn worker(
             return;
         }
     };
+    if let Some(schema) = schema.filter(|s| !s.is_empty()) {
+        let statement = crate::Dialect::new(config.kind).use_schema(&schema);
+        if let Err(err) = conn.execute(&statement, 0, &mut |_| true) {
+            let error = format!("Could not switch to schema {schema}: {err:#}");
+            let _ = events.unbounded_send(Event::ConnectFailed(error));
+            return;
+        }
+    }
     *cancel.lock().unwrap() = conn.cancel_fn();
     if events.unbounded_send(Event::Connected { version: conn.server_version() }).is_err() {
         return;
