@@ -1,0 +1,16 @@
+# Build image for portable Linux binaries.
+#
+# Ubuntu 18.04 ships glibc 2.27, so a binary linked here only references
+# symbols up to GLIBC_2.27 and runs on any distribution with glibc >= 2.27
+# (the project requirement is "2.30 or lower").
+FROM ubuntu:18.04
+
+COPY docker/glibc-builder-setup.sh /tmp/glibc-builder-setup.sh
+RUN /tmp/glibc-builder-setup.sh
+
+ENV RUSTUP_HOME=/opt/rustup CARGO_HOME=/opt/cargo PATH=/opt/cargo/bin:$PATH
+RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+    | sh -s -- -y --profile minimal --default-toolchain stable \
+ && chmod -R a+rwX /opt/rustup /opt/cargo
+
+WORKDIR /src
