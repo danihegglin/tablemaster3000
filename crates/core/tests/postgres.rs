@@ -120,3 +120,39 @@ fn postgres_end_to_end() {
         2
     );
 }
+
+/// Runs one statement on a session and returns the first column of every row.
+fn session_query(session: &tm_core::Session, events: &mut futures::channel::mpsc::UnboundedReceiver<tm_core::Event>, sql: &str) -> Result<Vec<Option<String>>, String> {
+    use futures::StreamExt;
+    session.send(tm_core::Command::Execute { id: 1, sql: sql.into(), max_rows: 1000, source: None });
+    let mut values = Vec::new();
+    futures::executor::block_on(async {
+        while let Some(event) = events.next().await {
+            match event {
+                tm_core::Event::ConnectFailed(error) => return Err(error),
+                tm_core::Event::Rows { chunk, .. } => values.extend((0..chunk.rows()).map(|r| chunk.get(r, 0).map(str::to_owned))),
+                tm_core::Event::Finished { result, .. } => return result.map(|_| values),
+                _ => {}
+            }
+        }
+        Err("session ended".into())
+    })
+}
+
+#[test]
+fn postgres_schema_scoped_session() {
+    let Some(config) = config() else {
+        eprintln!("TM_TEST_PG not set, skipping");
+        return;
+    };
+    let (session, mut events) = tm_core::Session::spawn_scoped(config.clone(), Some("shop".into()));
+    assert_eq!(session_query(&session, &mut events, "select current_schema()").unwrap(), [Some("shop".to_string())]);
+    // Unqualified names resolve in the scoped schema.
+    let count = session_query(&session, &mut events, "select count(*) from customers").unwrap();
+    assert!(count[0].as_deref().unwrap().parse::<u64>().unwrap() > 0);
+    // The scope survives the cursor path's own transactions.
+    assert_eq!(session_query(&session, &mut events, "select current_schema()").unwrap(), [Some("shop".to_string())]);
+
+    let (session, mut events) = tm_core::Session::spawn_scoped(config, Some("public".into()));
+    assert_eq!(session_query(&session, &mut events, "show search_path").unwrap(), [Some("public".to_string())]);
+}

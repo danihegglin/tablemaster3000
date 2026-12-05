@@ -17,6 +17,8 @@ use crate::workspace::Workspace;
 pub enum Target {
     Tab { window: AnyWindowHandle, workspace: WeakEntity<Workspace>, tab: usize },
     Connection(ConnectionConfig),
+    /// Open a schema view (console + data) for a schema of a connection.
+    Schema { config: ConnectionConfig, schema: String },
 }
 
 #[derive(Clone)]
@@ -119,6 +121,7 @@ impl Render for Switcher {
             let this = this.clone();
             let marker: SharedString = match (&entry.target, entry.running) {
                 (Target::Connection(_), _) => "＋".into(),
+                (Target::Schema { .. }, _) => "⊞".into(),
                 (_, true) => "●".into(),
                 (_, false) => "○".into(),
             };

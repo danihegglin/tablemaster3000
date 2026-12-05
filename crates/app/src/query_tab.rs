@@ -64,7 +64,18 @@ enum Outcome {
 
 pub struct QueryTab {
     pub config: ConnectionConfig,
+    /// The schema this tab's session is scoped to (its current schema), if any.
+    pub schema: Option<String>,
     pub title: String,
+    /// Hides the toolbar (and the editor when `show_editor` is off) so the tab
+    /// fits in a tile of the multiview; every action stays on its key.
+    pub compact: bool,
+    pub show_editor: bool,
+    /// Shows the row editing buttons. Off for consoles, whose results are
+    /// never editable.
+    pub edit_tools: bool,
+    /// Shown in the empty result area before anything has run.
+    pub empty_hint: SharedString,
     session: Session,
     session_generation: u64,
     link: Link,
@@ -98,8 +109,13 @@ impl Focusable for QueryTab {
 impl QueryTab {
     /// Opens a database session and forwards its events to this tab.
     /// `generation` lets the tab ignore events of a session it has replaced.
-    fn open_session(config: &ConnectionConfig, generation: u64, cx: &mut Context<Self>) -> Session {
-        let (session, mut events) = Session::spawn(config.clone());
+    fn open_session(
+        config: &ConnectionConfig,
+        schema: Option<String>,
+        generation: u64,
+        cx: &mut Context<Self>,
+    ) -> Session {
+        let (session, mut events) = Session::spawn_scoped(config.clone(), schema);
         cx.spawn(async move |this, cx| {
             while let Some(event) = events.next().await {
                 let alive = this.update(cx, |tab, cx| {
@@ -128,7 +144,7 @@ impl QueryTab {
     /// went away. The editor text and the shown result stay.
     fn reconnect(&mut self, _: &Reconnect, _: &mut Window, cx: &mut Context<Self>) {
         self.session_generation += 1;
-        self.session = Self::open_session(&self.config, self.session_generation, cx);
+        self.session = Self::open_session(&self.config, self.schema.clone(), self.session_generation, cx);
         self.link = Link::Connecting;
         self.running = None;
         self.saving = false;
@@ -138,7 +154,12 @@ impl QueryTab {
     }
 
     pub fn new(config: ConnectionConfig, title: String, cx: &mut Context<Self>) -> Self {
-        let session = Self::open_session(&config, 0, cx);
+        Self::new_scoped(config, None, title, cx)
+    }
+
+    /// A tab whose session runs with `schema` as its current schema.
+    pub fn new_scoped(config: ConnectionConfig, schema: Option<String>, title: String, cx: &mut Context<Self>) -> Self {
+        let session = Self::open_session(&config, schema.clone(), 0, cx);
 
         let editor = cx.new(TextEditor::sql);
         let grid = cx.new(ResultGrid::new);
@@ -159,7 +180,12 @@ impl QueryTab {
 
         Self {
             config,
+            schema,
             title,
+            compact: false,
+            show_editor: true,
+            edit_tools: true,
+            empty_hint: "Results appear here.".into(),
             session,
             session_generation: 0,
             link: Link::Connecting,
@@ -192,7 +218,29 @@ impl QueryTab {
     }
 
     pub fn focus_editor(&self, window: &mut Window, cx: &App) {
-        window.focus(&self.editor.focus_handle(cx));
+        if self.show_editor {
+            window.focus(&self.editor.focus_handle(cx));
+        } else {
+            window.focus(&self.grid.focus_handle(cx));
+        }
+    }
+
+    /// Whether keyboard focus is anywhere inside this tab.
+    pub fn contains_focus(&self, window: &Window, cx: &App) -> bool {
+        self.focus.contains_focused(window, cx)
+    }
+
+    pub fn focus_grid(&self, window: &mut Window, cx: &App) {
+        window.focus(&self.grid.focus_handle(cx));
+    }
+
+    pub fn set_editor_height(&mut self, height: f32) {
+        self.editor_height = height;
+    }
+
+    /// The table the grid currently shows, if it was opened as a table.
+    pub fn table(&self) -> Option<&TableRef> {
+        self.table.as_ref().map(|(table, _)| table)
     }
 
     pub fn set_sql(&mut self, text: &str, cx: &mut Context<Self>) {
@@ -400,6 +448,7 @@ impl QueryTab {
         match &self.outcome {
             Outcome::None => match &self.link {
                 Link::Connecting => "Connecting…".into(),
+                Link::Ready(_) if self.compact => "Ready".into(),
                 Link::Ready(_) => "Ready. Ctrl+Enter runs the statement under the cursor.".into(),
                 Link::Failed(_) => "Connection failed".into(),
             },
@@ -470,6 +519,7 @@ impl Render for QueryTab {
             .bg(panel)
             .border_b_1()
             .border_color(border)
+            .overflow_hidden()
             .child(primary_button("run", "▶ Run", connected, cx, {
                 let this = this.clone();
                 move |_, window, cx| this.update(cx, |tab, cx| tab.run(&Run, window, cx))
@@ -488,8 +538,8 @@ impl Render for QueryTab {
                     this.update(cx, |tab, cx| tab.reconnect(&Reconnect, window, cx))
                 })
             }))
-            .child(separator(cx))
-            .child(button("add-row", "+ Row", editable, cx, {
+            .when(self.edit_tools, |s| s.child(separator(cx)))
+            .when(self.edit_tools, |s| s.child(button("add-row", "+ Row", editable, cx, {
                 let this = this.clone();
                 move |_, window, cx| this.update(cx, |tab, cx| tab.add_row(&AddRow, window, cx))
             }))
@@ -510,7 +560,7 @@ impl Render for QueryTab {
             .child(button("revert", "↶ Revert", pending > 0, cx, {
                 let this = this.clone();
                 move |_, window, cx| this.update(cx, |tab, cx| tab.revert(&Revert, window, cx))
-            }))
+            })))
             .child(div().flex_1())
             .child(input_box(cx).w(px(220.)).child(self.filter.clone()));
 
@@ -542,7 +592,7 @@ impl Render for QueryTab {
                 (Outcome::Done { .. }, _) => (status.clone(), ok),
                 (Outcome::Failed, _) => ("The query failed; see the message above.".to_string(), text_dim),
                 _ if running => ("Running…".to_string(), text_dim),
-                _ => ("Results appear here.".to_string(), text_dim),
+                _ => (self.empty_hint.to_string(), text_dim),
             };
             div()
                 .flex_1()
@@ -559,10 +609,16 @@ impl Render for QueryTab {
             Link::Connecting => warn,
             Link::Failed(_) => error_color,
         };
+        let name = match &self.schema {
+            Some(schema) => format!("{} · {schema}", self.config.display_name()),
+            None => self.config.display_name(),
+        };
         let link_text: SharedString = match &self.link {
-            Link::Ready(version) => format!("{} · {}", self.config.display_name(), version).into(),
-            Link::Connecting => format!("{} · connecting…", self.config.display_name()).into(),
-            Link::Failed(_) => format!("{} · disconnected", self.config.display_name()).into(),
+            // In a tile there is no room for the server version.
+            Link::Ready(_) if self.compact => name.into(),
+            Link::Ready(version) => format!("{name} · {version}").into(),
+            Link::Connecting => format!("{name} · connecting…").into(),
+            Link::Failed(_) => format!("{name} · disconnected").into(),
         };
         let status_bar = div()
             .flex()
@@ -614,9 +670,11 @@ impl Render for QueryTab {
                 }
             }))
             .on_mouse_up(MouseButton::Left, cx.listener(|tab, _, _, _| tab.resizing = false))
-            .child(toolbar)
-            .child(div().flex_none().h(px(self.editor_height)).py_1().child(self.editor.clone()))
-            .child(
+            .when(!self.compact, |s| s.child(toolbar))
+            .when(self.show_editor, |s| {
+                s.child(div().flex_none().h(px(self.editor_height)).py_1().child(self.editor.clone()))
+            })
+            .when(self.show_editor, |s| s.child(
                 div()
                     .id("split")
                     .flex_none()
@@ -633,7 +691,7 @@ impl Render for QueryTab {
                             tab.resize_anchor = f32::from(event.position.y);
                         }),
                     ),
-            )
+            ))
             .children(error_panel)
             .child(result_area)
             .child(status_bar)

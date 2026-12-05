@@ -3,12 +3,16 @@
 //! Windows are cheap and independent. Any tab can be moved into a window of
 //! its own, a table can be opened straight into a new window, and the
 //! switcher jumps between all tabs of all windows.
+//!
+//! A tab is either a plain query tab or a schema view (console plus data view
+//! for one schema). The tabs of a window can also be tiled so that several of
+//! them, typically one schema view per schema, are visible at once.
 
 use std::collections::HashSet;
 
 use futures::StreamExt;
 use gpui::{
-    actions, div, prelude::*, px, size, uniform_list, AnyWindowHandle, App, Bounds, ClickEvent,
+    actions, div, prelude::*, px, size, uniform_list, AnyElement, AnyWindowHandle, App, Bounds, ClickEvent,
     Context, Entity, FocusHandle, Focusable, Global, KeyBinding, MouseButton, SharedString,
     Subscription, TitlebarOptions, WeakEntity, Window, WindowBounds, WindowOptions,
 };
@@ -16,6 +20,7 @@ use tm_core::{Command, ConnectionConfig, Event, SchemaInfo, Session, TableKind, 
 
 use crate::form::{ConnectionForm, FormEvent};
 use crate::query_tab::QueryTab;
+use crate::schema_view::SchemaView;
 use crate::store::Store;
 use crate::switcher::{Entry, Switcher, SwitcherEvent, Target};
 use crate::theme::theme;
@@ -25,9 +30,14 @@ actions!(
     workspace,
     [
         NewTab, CloseTab, NextTab, PrevTab, NewWindow, MoveTabToNewWindow, ToggleSwitcher,
-        ToggleSidebar, NewConnection, Dismiss, Quit
+        ToggleSidebar, NewConnection, Dismiss, Quit, ToggleTiled, ActivateTab1, ActivateTab2,
+        ActivateTab3, ActivateTab4, ActivateTab5, ActivateTab6, ActivateTab7, ActivateTab8, ActivateTab9
     ]
 );
+
+/// The most schema views "open all schemas" creates at once; each view holds
+/// two sessions.
+const MAX_MULTIVIEW: usize = 9;
 
 pub const CONTEXT: &str = "Workspace";
 
@@ -46,6 +56,16 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("ctrl-b", ToggleSidebar, c),
         KeyBinding::new("ctrl-alt-n", NewConnection, c),
         KeyBinding::new("escape", Dismiss, c),
+        KeyBinding::new("ctrl-shift-l", ToggleTiled, c),
+        KeyBinding::new("alt-1", ActivateTab1, c),
+        KeyBinding::new("alt-2", ActivateTab2, c),
+        KeyBinding::new("alt-3", ActivateTab3, c),
+        KeyBinding::new("alt-4", ActivateTab4, c),
+        KeyBinding::new("alt-5", ActivateTab5, c),
+        KeyBinding::new("alt-6", ActivateTab6, c),
+        KeyBinding::new("alt-7", ActivateTab7, c),
+        KeyBinding::new("alt-8", ActivateTab8, c),
+        KeyBinding::new("alt-9", ActivateTab9, c),
         KeyBinding::new("ctrl-q", Quit, None),
     ]);
     cx.set_global(Windows::default());
@@ -109,6 +129,79 @@ struct Node {
     schemas: Vec<SchemaInfo>,
     expanded: bool,
     open_schemas: HashSet<String>,
+    /// "Open all schemas" was asked for before the schema list arrived.
+    pending_multiview: bool,
+}
+
+/// What a tab shows.
+#[derive(Clone)]
+pub enum Tab {
+    Query(Entity<QueryTab>),
+    Schema(Entity<SchemaView>),
+}
+
+impl Tab {
+    pub fn title(&self, cx: &App) -> String {
+        match self {
+            Tab::Query(tab) => tab.read(cx).title.clone(),
+            Tab::Schema(view) => view.read(cx).title(),
+        }
+    }
+
+    pub fn config(&self, cx: &App) -> ConnectionConfig {
+        match self {
+            Tab::Query(tab) => tab.read(cx).config.clone(),
+            Tab::Schema(view) => view.read(cx).config.clone(),
+        }
+    }
+
+    pub fn is_running(&self, cx: &App) -> bool {
+        match self {
+            Tab::Query(tab) => tab.read(cx).is_running(),
+            Tab::Schema(view) => view.read(cx).is_running(cx),
+        }
+    }
+
+    pub fn has_pending_changes(&self, cx: &App) -> bool {
+        match self {
+            Tab::Query(tab) => tab.read(cx).has_pending_changes(cx),
+            Tab::Schema(view) => view.read(cx).has_pending_changes(cx),
+        }
+    }
+
+    pub fn focus(&self, window: &mut Window, cx: &App) {
+        match self {
+            Tab::Query(tab) => tab.read(cx).focus_editor(window, cx),
+            Tab::Schema(view) => view.read(cx).focus_console(window, cx),
+        }
+    }
+
+    fn set_compact(&self, compact: bool, cx: &mut App) {
+        match self {
+            Tab::Query(tab) => tab.update(cx, |tab, cx| {
+                tab.compact = compact;
+                cx.notify();
+            }),
+            Tab::Schema(view) => view.update(cx, |view, cx| view.set_compact(compact, cx)),
+        }
+    }
+
+    fn element(&self) -> AnyElement {
+        match self {
+            Tab::Query(tab) => tab.clone().into_any_element(),
+            Tab::Schema(view) => view.clone().into_any_element(),
+        }
+    }
+
+    fn schema_view(&self, config: &ConnectionConfig, schema: &str, cx: &App) -> Option<Entity<SchemaView>> {
+        match self {
+            Tab::Schema(view) => {
+                let v = view.read(cx);
+                (&v.config == config && v.schema == schema).then(|| view.clone())
+            }
+            Tab::Query(_) => None,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -126,7 +219,10 @@ enum Modal {
 
 pub struct Workspace {
     focus: FocusHandle,
-    tabs: Vec<(Entity<QueryTab>, Subscription)>,
+    tabs: Vec<(Tab, Subscription)>,
+    /// Show every tab at once in a grid (the multiview) instead of one.
+    tiled: bool,
+    handle: AnyWindowHandle,
     active: usize,
     nodes: Vec<Node>,
     next_node_id: u64,
@@ -152,6 +248,8 @@ impl Workspace {
         let mut workspace = Self {
             focus: cx.focus_handle(),
             tabs: Vec::new(),
+            tiled: false,
+            handle: window.window_handle(),
             active: 0,
             nodes: Vec::new(),
             next_node_id: 0,
@@ -200,6 +298,7 @@ impl Workspace {
             schemas: Vec::new(),
             expanded: false,
             open_schemas: HashSet::new(),
+            pending_multiview: false,
         }
     }
 
@@ -223,7 +322,7 @@ impl Workspace {
             cx.spawn(async move |this, cx| {
                 while let Some(event) = events.next().await {
                     let alive = this.update(cx, |workspace, cx| {
-                        let Some(node) = workspace.nodes.iter_mut().find(|n| n.id == id) else { return };
+                        let Some(node) = workspace.nodes.iter_mut().find(|n| n.id == id) else { return false };
                         match event {
                             Event::ConnectFailed(error) => {
                                 node.state = NodeState::Failed(error);
@@ -241,14 +340,35 @@ impl Workspace {
                                 }
                                 node.schemas = schemas;
                                 node.state = NodeState::Loaded;
+                                let config = node.config.clone();
+                                workspace.refresh_schema_views(&config, cx);
                             }
                             Event::Schemas(Err(error)) => node.state = NodeState::Failed(error),
                             _ => {}
                         }
                         cx.notify();
+                        let node = workspace.nodes.iter_mut().find(|n| n.id == id);
+                        match node {
+                            Some(node) if node.pending_multiview && !matches!(node.state, NodeState::Loading) => {
+                                node.pending_multiview = false;
+                                matches!(node.state, NodeState::Loaded)
+                            }
+                            _ => false,
+                        }
                     });
-                    if alive.is_err() {
-                        break;
+                    match alive {
+                        Err(_) => break,
+                        Ok(true) => {
+                            let Ok(handle) = this.read_with(cx, |workspace, _| workspace.handle) else { break };
+                            let _ = cx.update_window(handle, |_, window, cx| {
+                                let _ = this.update(cx, |workspace, cx| {
+                                    if let Some(node) = workspace.nodes.iter().position(|n| n.id == id) {
+                                        workspace.open_multiview(node, window, cx);
+                                    }
+                                });
+                            });
+                        }
+                        Ok(false) => {}
                     }
                 }
             })
@@ -334,6 +454,19 @@ impl Workspace {
                     .child(div().text_size(px(11.)).text_color(faint).child(n.config.kind.label()))
                     .child(
                         div()
+                            .id(("multiview", ix))
+                            .px_1()
+                            .rounded_sm()
+                            .text_color(dim)
+                            .hover(move |s| s.bg(hover).text_color(text))
+                            .child("⊞")
+                            .on_click(cx.listener(move |workspace, _, window, cx| {
+                                cx.stop_propagation();
+                                workspace.open_multiview(node, window, cx);
+                            })),
+                    )
+                    .child(
+                        div()
                             .id(("edit", ix))
                             .px_1()
                             .rounded_sm()
@@ -372,7 +505,25 @@ impl Workspace {
                     .child(div().w(px(10.)).text_color(dim).child(if open { "▾" } else { "▸" }))
                     .child(div().flex_1().child(SharedString::from(s.name.clone())))
                     .child(div().text_size(px(11.)).text_color(faint).child(s.tables.len().to_string()))
-                    .on_click(cx.listener(move |workspace, _, _, cx| {
+                    .child({
+                        let name = name.clone();
+                        div()
+                            .id(("schema-view", ix))
+                            .px_1()
+                            .rounded_sm()
+                            .text_color(dim)
+                            .hover(move |s| s.bg(hover).text_color(text))
+                            .child("⊞")
+                            .on_click(cx.listener(move |workspace, _, window, cx| {
+                                cx.stop_propagation();
+                                workspace.open_schema_view(node, &name, window, cx);
+                            }))
+                    })
+                    .on_click(cx.listener(move |workspace, event: &ClickEvent, window, cx| {
+                        if event.click_count() >= 2 {
+                            workspace.open_schema_view(node, &name, window, cx);
+                            return;
+                        }
                         let open = &mut workspace.nodes[node].open_schemas;
                         if !open.remove(&name) {
                             open.insert(name.clone());
@@ -407,7 +558,15 @@ impl Workspace {
                         if event.modifiers().control || event.modifiers().platform {
                             open_table_window(config, table_ref.clone(), cx);
                         } else if event.click_count() >= 2 {
-                            workspace.open_table(config, table_ref.clone(), window, cx);
+                            // Into the data view of this schema's view when one
+                            // is open here, otherwise into a tab of its own.
+                            let view = workspace.tabs.iter().position(|(tab, _)| {
+                                tab.schema_view(&config, &table_ref.schema, cx).is_some()
+                            });
+                            match view {
+                                Some(ix) => workspace.open_in_schema_view(ix, table_ref.clone(), window, cx),
+                                None => workspace.open_table(config, table_ref.clone(), window, cx),
+                            }
                         }
                     }))
                     .on_mouse_down(
@@ -425,7 +584,15 @@ impl Workspace {
     // --- tabs ----------------------------------------------------------------
 
     pub fn add_tab(&mut self, tab: Entity<QueryTab>, window: &mut Window, cx: &mut Context<Self>) {
-        let subscription = cx.observe(&tab, |_, _, cx| cx.notify());
+        self.add_item(Tab::Query(tab), window, cx);
+    }
+
+    pub fn add_item(&mut self, tab: Tab, window: &mut Window, cx: &mut Context<Self>) {
+        tab.set_compact(self.tiled, cx);
+        let subscription = match &tab {
+            Tab::Query(entity) => cx.observe(entity, |_, _, cx| cx.notify()),
+            Tab::Schema(entity) => cx.observe(entity, |_, _, cx| cx.notify()),
+        };
         self.tabs.push((tab, subscription));
         self.activate(self.tabs.len() - 1, window, cx);
     }
@@ -433,8 +600,112 @@ impl Workspace {
     pub fn activate(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         if ix < self.tabs.len() {
             self.active = ix;
-            self.tabs[ix].0.read(cx).focus_editor(window, cx);
+            self.tabs[ix].0.focus(window, cx);
             cx.notify();
+        }
+    }
+
+    /// Opens (or jumps to) the console + data view of one schema.
+    pub fn open_schema_view(&mut self, node_ix: usize, schema: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let config = self.nodes[node_ix].config.clone();
+        if let Some(ix) = self.tabs.iter().position(|(tab, _)| tab.schema_view(&config, schema, cx).is_some()) {
+            self.activate(ix, window, cx);
+            return;
+        }
+        let tables = self.nodes[node_ix]
+            .schemas
+            .iter()
+            .find(|s| s.name == schema)
+            .map(|s| s.tables.clone())
+            .unwrap_or_default();
+        let schema = schema.to_string();
+        let view = cx.new(|cx| SchemaView::new(config, schema, tables, cx));
+        self.add_item(Tab::Schema(view), window, cx);
+    }
+
+    /// Opens a schema view for every schema of the connection (up to
+    /// [`MAX_MULTIVIEW`]) and tiles them, so all schemas are visible at once.
+    /// When this window already holds other work, the multiview gets a window
+    /// of its own (sidebar hidden, so the tiles get the whole width).
+    pub fn open_multiview(&mut self, node_ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let config = self.nodes[node_ix].config.clone();
+        let other_work = self.tabs.iter().any(|(tab, _)| match tab {
+            Tab::Schema(view) => view.read(cx).config != config,
+            Tab::Query(_) => true,
+        });
+        if other_work {
+            cx.defer(move |cx| {
+                open_window(cx, move |workspace, window, cx| {
+                    let node = workspace.ensure_node(&config);
+                    workspace.sidebar_visible = false;
+                    workspace.open_multiview(node, window, cx);
+                });
+            });
+            return;
+        }
+        let node = &mut self.nodes[node_ix];
+        if !matches!(node.state, NodeState::Loaded) {
+            node.pending_multiview = true;
+            if !node.expanded {
+                self.toggle_node(node_ix, cx);
+            } else if !matches!(self.nodes[node_ix].state, NodeState::Loading) {
+                self.load_schemas(node_ix, cx);
+            }
+            return;
+        }
+        let names: Vec<String> = node.schemas.iter().map(|s| s.name.clone()).take(MAX_MULTIVIEW).collect();
+        let first = self.tabs.len();
+        for name in &names {
+            self.open_schema_view(node_ix, name, window, cx);
+        }
+        self.set_tiled(true, cx);
+        // Start on the first schema rather than the last one opened.
+        let config = self.nodes[node_ix].config.clone();
+        let target = names
+            .first()
+            .and_then(|name| self.tabs.iter().position(|(tab, _)| tab.schema_view(&config, name, cx).is_some()))
+            .unwrap_or(first);
+        self.activate(target, window, cx);
+    }
+
+    fn open_in_schema_view(&mut self, ix: usize, table: TableRef, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some((Tab::Schema(view), _)) = self.tabs.get(ix) {
+            let view = view.clone();
+            self.active = ix;
+            view.update(cx, |view, cx| view.open_table(table, window, cx));
+            cx.notify();
+        }
+    }
+
+    /// Hands a freshly loaded schema tree to the open schema views.
+    fn refresh_schema_views(&mut self, config: &ConnectionConfig, cx: &mut Context<Self>) {
+        let Some(node) = self.nodes.iter().find(|n| &n.config == config) else { return };
+        for (tab, _) in &self.tabs {
+            if let Tab::Schema(view) = tab {
+                let (same, schema) = {
+                    let v = view.read(cx);
+                    (&v.config == config, v.schema.clone())
+                };
+                if let Some(info) = node.schemas.iter().find(|s| same && s.name == schema) {
+                    let tables = info.tables.clone();
+                    view.update(cx, |view, cx| view.set_tables(tables, cx));
+                }
+            }
+        }
+    }
+
+    fn set_tiled(&mut self, tiled: bool, cx: &mut Context<Self>) {
+        self.tiled = tiled;
+        for (tab, _) in &self.tabs {
+            tab.set_compact(tiled, cx);
+        }
+        cx.notify();
+    }
+
+    fn toggle_tiled(&mut self, _: &ToggleTiled, window: &mut Window, cx: &mut Context<Self>) {
+        self.set_tiled(!self.tiled, cx);
+        if let Some((tab, _)) = self.tabs.get(self.active) {
+            tab.focus(window, cx);
         }
     }
 
@@ -476,7 +747,7 @@ impl Workspace {
     fn current_config(&self, cx: &App) -> Option<ConnectionConfig> {
         self.tabs
             .get(self.active)
-            .map(|(tab, _)| tab.read(cx).config.clone())
+            .map(|(tab, _)| tab.config(cx))
             .or_else(|| self.nodes.iter().find(|n| n.expanded).map(|n| n.config.clone()))
             .or_else(|| self.nodes.first().map(|n| n.config.clone()))
     }
@@ -539,9 +810,9 @@ impl Workspace {
         cx.notify();
         cx.defer(move |cx| {
             open_window(cx, move |workspace, window, cx| {
-                let config = tab.read(cx).config.clone();
+                let config = tab.config(cx);
                 workspace.ensure_node(&config);
-                workspace.add_tab(tab, window, cx);
+                workspace.add_item(tab, window, cx);
             });
         });
     }
@@ -556,7 +827,7 @@ impl Workspace {
     fn close_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.modal.take().is_some() {
             match self.tabs.get(self.active) {
-                Some((tab, _)) => tab.read(cx).focus_editor(window, cx),
+                Some((tab, _)) => tab.focus(window, cx),
                 None => window.focus(&self.focus),
             }
             cx.notify();
@@ -635,14 +906,13 @@ impl Workspace {
             let Some(workspace) = weak.upgrade() else { continue };
             number += 1;
             // `self` is mid-update and cannot be read through its handle.
-            let describe = |tabs: &[(Entity<QueryTab>, Subscription)], active: usize, entries: &mut Vec<Entry>| {
+            let describe = |tabs: &[(Tab, Subscription)], active: usize, entries: &mut Vec<Entry>| {
                 for (ix, (tab, _)) in tabs.iter().enumerate() {
-                    let tab = tab.read(cx);
                     entries.push(Entry {
                         target: Target::Tab { window: handle, workspace: weak.clone(), tab: ix },
-                        label: tab.title.clone(),
-                        detail: format!("window {number} · {}", tab.config.display_name()),
-                        running: tab.is_running(),
+                        label: tab.title(cx),
+                        detail: format!("window {number} · {}", tab.config(cx).display_name()),
+                        running: tab.is_running(cx),
                         current: handle == here && ix == active,
                     });
                 }
@@ -652,6 +922,21 @@ impl Workspace {
             } else {
                 let other = workspace.read(cx);
                 describe(&other.tabs, other.active, &mut entries);
+            }
+        }
+        // Schemas without a view in this window yet: Enter opens one.
+        for node in &self.nodes {
+            for schema in &node.schemas {
+                let open = self.tabs.iter().any(|(tab, _)| tab.schema_view(&node.config, &schema.name, cx).is_some());
+                if !open {
+                    entries.push(Entry {
+                        target: Target::Schema { config: node.config.clone(), schema: schema.name.clone() },
+                        label: format!("Schema view: {}", schema.name),
+                        detail: node.config.display_name(),
+                        running: false,
+                        current: false,
+                    });
+                }
             }
         }
         for node in &self.nodes {
@@ -668,6 +953,12 @@ impl Workspace {
         let subscription = cx.subscribe_in(&switcher, window, |workspace, _, event: &SwitcherEvent, window, cx| {
             match event {
                 SwitcherEvent::Dismiss => {}
+                SwitcherEvent::Choose(Target::Schema { config, schema }) => {
+                    workspace.modal = None;
+                    let node = workspace.ensure_node(config);
+                    workspace.open_schema_view(node, &schema.clone(), window, cx);
+                    return;
+                }
                 SwitcherEvent::Choose(Target::Connection(config)) => {
                     workspace.modal = None;
                     workspace.new_query(config.clone(), window, cx);
@@ -700,11 +991,52 @@ impl Workspace {
     fn title(&self, cx: &App) -> String {
         match self.tabs.get(self.active) {
             Some((tab, _)) => {
-                let tab = tab.read(cx);
-                format!("{} · {} · TableMaster", tab.title, tab.config.display_name())
+                format!("{} · {} · TableMaster", tab.title(cx), tab.config(cx).display_name())
             }
             None => "TableMaster".to_string(),
         }
+    }
+}
+
+impl Workspace {
+    /// The multiview: every tab in a grid, the active one outlined.
+    fn render_tiles(&self, cx: &mut Context<Self>) -> gpui::Div {
+        let t = theme(cx);
+        let (border, accent, gutter) = (t.border, t.accent, t.panel);
+        let n = self.tabs.len();
+        let cols = if n <= 3 { n } else { (n as f32).sqrt().ceil() as usize };
+        let rows: Vec<Vec<usize>> = (0..n).collect::<Vec<_>>().chunks(cols.max(1)).map(|c| c.to_vec()).collect();
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .gap(px(3.))
+            .p(px(3.))
+            .bg(gutter)
+            .children(rows.into_iter().map(|row| {
+                div().flex().flex_1().min_h_0().gap(px(3.)).children(row.into_iter().map(|ix| {
+                    let active = ix == self.active;
+                    div()
+                        .flex()
+                        .flex_1()
+                        .min_w_0()
+                        .min_h_0()
+                        .overflow_hidden()
+                        .border_1()
+                        .border_color(if active { accent } else { border })
+                        // Clicking into a tile makes it the active tab without
+                        // moving focus away from what was clicked.
+                        // (capture phase: the editor and grid stop the bubble).
+                        .capture_any_mouse_down(cx.listener(move |workspace, _, _, cx| {
+                            if workspace.active != ix {
+                                workspace.active = ix;
+                                cx.notify();
+                            }
+                        }))
+                        .child(self.tabs[ix].0.element())
+                }))
+            }))
     }
 }
 
@@ -726,6 +1058,9 @@ const SHORTCUTS: &[(&str, &str)] = &[
     ("Ctrl+T / Ctrl+W", "new tab / close tab"),
     ("Ctrl+Shift+N", "new window on the same connection"),
     ("Ctrl+Shift+M", "move this tab into its own window"),
+    ("⊞ on a schema", "console + data view for that schema; ⊞ on a connection: all schemas"),
+    ("Alt+1..9 / Ctrl+Shift+L", "jump to tab 1..9 / tile all tabs side by side"),
+    ("F7", "in a schema view: switch between console and data"),
     ("Ctrl+click a table", "open it in a new window"),
     ("Enter or double-click a cell", "edit it; Ctrl+S saves, Delete sets NULL"),
     ("Ctrl+F", "filter the loaded rows; click a header to sort"),
@@ -812,11 +1147,10 @@ impl Render for Workspace {
                     .h_full()
                     .overflow_x_scroll()
                     .children(self.tabs.iter().enumerate().map(|(ix, (tab, _))| {
-                        let state = tab.read(cx);
                         let active = ix == self.active;
-                        let marker = if state.is_running() {
+                        let marker = if tab.is_running(cx) {
                             Some(("●", accent))
-                        } else if state.has_pending_changes(cx) {
+                        } else if tab.has_pending_changes(cx) {
                             Some(("●", warn))
                         } else {
                             None
@@ -840,7 +1174,10 @@ impl Render for Workspace {
                             })
                             .when(!active, |s| s.hover(move |s| s.bg(hover)))
                             .children(marker.map(|(glyph, color)| div().text_size(px(9.)).text_color(color).child(glyph)))
-                            .child(SharedString::from(state.title.clone()))
+                            .children((ix < 9).then(|| {
+                                div().text_size(px(10.)).text_color(faint).child(format!("{}", ix + 1))
+                            }))
+                            .child(SharedString::from(tab.title(cx)))
                             .child(
                                 div()
                                     .id(("close", ix))
@@ -868,6 +1205,10 @@ impl Render for Workspace {
                     .items_center()
                     .gap_1()
                     .px_2()
+                    .child(button("tile", if self.tiled { "▣ Single" } else { "⊞ Tile" }, self.tabs.len() > 1 || self.tiled, cx, {
+                        let this = this.clone();
+                        move |_, window, cx| this.update(cx, |workspace, cx| workspace.toggle_tiled(&ToggleTiled, window, cx))
+                    }))
                     .child(button("new-tab", "+", true, cx, {
                         let this = this.clone();
                         move |_, window, cx| this.update(cx, |workspace, cx| workspace.new_tab(&NewTab, window, cx))
@@ -893,7 +1234,8 @@ impl Render for Workspace {
             );
 
         let content = match self.tabs.get(self.active) {
-            Some((tab, _)) => div().flex_1().min_h_0().child(tab.clone()),
+            Some(_) if self.tiled => self.render_tiles(cx),
+            Some((tab, _)) => div().flex_1().min_h_0().child(tab.element()),
             None => div().flex_1().min_h_0().flex().items_center().justify_center().child(
                 div()
                     .flex()
@@ -962,6 +1304,16 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::toggle_sidebar))
             .on_action(cx.listener(Self::new_connection))
             .on_action(cx.listener(Self::dismiss))
+            .on_action(cx.listener(Self::toggle_tiled))
+            .on_action(cx.listener(|w, _: &ActivateTab1, window, cx| w.activate(0, window, cx)))
+            .on_action(cx.listener(|w, _: &ActivateTab2, window, cx| w.activate(1, window, cx)))
+            .on_action(cx.listener(|w, _: &ActivateTab3, window, cx| w.activate(2, window, cx)))
+            .on_action(cx.listener(|w, _: &ActivateTab4, window, cx| w.activate(3, window, cx)))
+            .on_action(cx.listener(|w, _: &ActivateTab5, window, cx| w.activate(4, window, cx)))
+            .on_action(cx.listener(|w, _: &ActivateTab6, window, cx| w.activate(5, window, cx)))
+            .on_action(cx.listener(|w, _: &ActivateTab7, window, cx| w.activate(6, window, cx)))
+            .on_action(cx.listener(|w, _: &ActivateTab8, window, cx| w.activate(7, window, cx)))
+            .on_action(cx.listener(|w, _: &ActivateTab9, window, cx| w.activate(8, window, cx)))
             .children(sidebar)
             .child(div().flex().flex_col().flex_1().min_w_0().h_full().child(tab_bar).child(content))
             .children(modal)

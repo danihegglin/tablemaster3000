@@ -4,6 +4,7 @@ mod editor;
 mod form;
 mod grid;
 mod query_tab;
+mod schema_view;
 mod store;
 mod switcher;
 mod theme;
@@ -117,6 +118,7 @@ fn main() {
         editor::init(cx);
         grid::init(cx);
         query_tab::init(cx);
+        schema_view::init(cx);
         workspace::init(cx);
 
         // Closing the last window ends the app.

@@ -47,6 +47,20 @@ impl Dialect {
         format!("SELECT * FROM {}", self.qualified(table))
     }
 
+    /// The statement that makes `schema` the default for unqualified names in
+    /// this session: the "current schema" of a schema-scoped tab.
+    pub fn use_schema(&self, schema: &str) -> String {
+        match self.kind {
+            // Keep `public` after the schema so extension functions installed
+            // there (uuid, pgcrypto, ...) still resolve.
+            DbKind::Postgres if schema == "public" => "SET search_path TO \"public\"".to_string(),
+            DbKind::Postgres => format!("SET search_path TO {}, \"public\"", self.quote_ident(schema)),
+            // A MySQL "schema" is a database.
+            DbKind::MySql => format!("USE {}", self.quote_ident(schema)),
+            DbKind::Oracle => format!("ALTER SESSION SET CURRENT_SCHEMA = {}", self.quote_ident(schema)),
+        }
+    }
+
     /// Statements that open / close the transaction wrapped around saved edits.
     pub fn begin(&self) -> Option<&'static str> {
         match self.kind {
@@ -80,5 +94,10 @@ mod tests {
         assert_eq!(my.quote_literal("O'Brien\\"), "'O''Brien\\\\'");
         let t = TableRef { schema: "public".into(), name: "users".into() };
         assert_eq!(pg.select_all(&t), "SELECT * FROM \"public\".\"users\"");
+        assert_eq!(pg.use_schema("Sales"), "SET search_path TO \"Sales\", \"public\"");
+        assert_eq!(pg.use_schema("public"), "SET search_path TO \"public\"");
+        assert_eq!(my.use_schema("shop"), "USE `shop`");
+        let ora = Dialect::new(DbKind::Oracle);
+        assert_eq!(ora.use_schema("HR"), "ALTER SESSION SET CURRENT_SCHEMA = \"HR\"");
     }
 }
