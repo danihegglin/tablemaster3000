@@ -1,0 +1,47 @@
+# Example databases for trying and developing TableMaster.
+#
+#   docker compose -f example-db/docker-compose.yml up -d     # start (seeds on first start)
+#   docker compose -f example-db/docker-compose.yml down -v   # stop and throw the data away
+#
+# Debug builds (`cargo run`) list both as saved connections, see README.
+# The ports are offset from the defaults so they do not clash with a local
+# PostgreSQL or MySQL.
+name: tablemaster-example
+
+services:
+  postgres:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: tm
+      POSTGRES_PASSWORD: tm
+      POSTGRES_DB: tmexample
+    ports: ["127.0.0.1:15432:5432"]
+    volumes:
+      - ./postgres:/docker-entrypoint-initdb.d:ro
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U tm -d tmexample"]
+      interval: 2s
+      timeout: 5s
+      retries: 60
+
+  mysql:
+    image: mariadb:10.11
+    environment:
+      MARIADB_USER: tm
+      MARIADB_PASSWORD: tm
+      MARIADB_DATABASE: shop
+      MARIADB_ROOT_PASSWORD: root
+    ports: ["127.0.0.1:13306:3306"]
+    volumes:
+      - ./mysql:/docker-entrypoint-initdb.d:ro
+      - mysqldata:/var/lib/mysql
+    healthcheck:
+      test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
+      interval: 2s
+      timeout: 5s
+      retries: 60
+
+volumes:
+  pgdata:
+  mysqldata:
