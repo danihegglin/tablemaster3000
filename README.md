@@ -118,11 +118,42 @@ already has.
 on the machine (it is loaded on demand, the app starts fine without it). To
 build without Oracle support: `--no-default-features --features postgres,mysql`.
 
+## Example database
+
+`example-db/` holds a PostgreSQL and a MariaDB server with seeded data, run by
+Docker Compose:
+
+```sh
+docker compose -f example-db/docker-compose.yml up -d --wait   # first start seeds, ~15 s
+docker compose -f example-db/docker-compose.yml down -v        # stop and drop the data
+```
+
+| Connection | URL | Contents |
+| --- | --- | --- |
+| Example PG | `postgres://tm:tm@127.0.0.1:15432/tmexample` | schemas `shop` (1M-row `orders`), `sales`, `hr`, `inventory` |
+| Example MariaDB | `mysql://tm:tm@127.0.0.1:13306/shop` | databases `shop` (200k-row `orders`), `sales`, `hr` |
+
+Both include views and a table without a primary key (opens read-only), and
+the ports are offset so they do not clash with a local server.
+
+Development builds (`cargo run`, any build with debug assertions) list both
+as saved connections, so a fresh checkout needs no setup. They are not written
+to `connections.json` unless you edit one; a deleted one comes back on the next
+start. `TM_EXAMPLE_DB=0` hides them, `TM_EXAMPLE_DB=1` shows them in a release
+build. Release builds do not list them by default.
+
+The driver tests also run against it:
+
+```sh
+TM_TEST_PG=tm:tm@127.0.0.1:15432/tmexample TM_TEST_MYSQL=tm:tm@127.0.0.1:13306/shop cargo test -p tm-core
+```
+
 ## Building
 
 ```sh
 # Development build (needs the usual GPUI system libraries, see docker/glibc-builder-setup.sh)
-cargo run -p tablemaster -- postgres://tm:tm@localhost/tmdemo
+docker compose -f example-db/docker-compose.yml up -d --wait
+cargo run -p tablemaster          # opens with the example connections listed
 
 # Portable Linux release binary, linked against glibc 2.27, with a symbol check
 scripts/build-linux.sh        # -> dist/tablemaster
@@ -162,6 +193,7 @@ crates/core   tm-core: driver abstraction, result storage, session worker
   chunk.rs        compact columnar-ish row storage shared with the UI by Arc
   session.rs      one worker thread per tab, commands in, events out
   sql.rs          statement splitter
+example-db    docker-compose.yml and seed SQL for the example databases
 crates/app    tablemaster: the GPUI application
   grid.rs         virtualized result grid, editing, sort/filter
   editor.rs       text editor element (SQL editor and all inputs)
